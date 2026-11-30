@@ -92,6 +92,16 @@ const TOOLS = [
     inputSchema: { type: 'object', required: ['renderId'], properties: { renderId: { type: 'string' } } },
   },
   {
+    name: 'fal_submit',
+    description: 'Start a fal.ai model run with the FAL_KEY stored on Vercel (no fal connector involved). Returns { request_id, status_url, response_url }.',
+    inputSchema: { type: 'object', properties: { endpoint_id: { type: 'string' }, input: { type: 'object' } }, required: ['endpoint_id', 'input'] },
+  },
+  {
+    name: 'fal_result',
+    description: 'Wait up to ~25s for a fal.ai run started with fal_submit. Returns { status: pending|completed|failed, result }, with up to 3 result images attached as image blocks.',
+    inputSchema: { type: 'object', properties: { status_url: { type: 'string' }, response_url: { type: 'string' } }, required: ['status_url', 'response_url'] },
+  },
+  {
     name: 'fetch_images',
     description: 'Fetch up to 4 images by URL (fal.media, Shotstack, Supabase only) and return them as image blocks, so a page that cannot load outside media can still look at them.',
     inputSchema: { type: 'object', properties: { urls: { type: 'array', items: { type: 'string' }, description: '1-4 image URLs' } }, required: ['urls'] },
@@ -304,6 +314,48 @@ async function imageBlock(url) {
   if (!mimeType) throw new Error('that URL did not return a JPEG, PNG or WebP image');
   return { type: 'image', data: buf.toString('base64'), mimeType };
 }
+// ── fal.ai, called directly ──────────────────────────────────────────────
+// The fal connector keeps renaming its tools; fal's own queue API does not.
+const FAL_QUEUE = 'https://queue.fal.run/';
+const falHeaders = () => ({ Authorization: `Key ${process.env.FAL_KEY}`, 'Content-Type': 'application/json' });
+const falUrlOk = (u) => { try { const x = new URL(u); return x.protocol === 'https:' && x.hostname === 'queue.fal.run'; } catch { return false; } };
+async function falSubmit({ endpoint_id, input }) {
+  if (!process.env.FAL_KEY) throw new Error('FAL_KEY is not set on Vercel');
+  if (!endpoint_id || !/^[a-z0-9][\w.-]*(\/[a-z0-9][\w.-]*)+$/i.test(endpoint_id)) throw new Error('endpoint_id is required');
+  const r = await fetch(FAL_QUEUE + endpoint_id, { method: 'POST', headers: falHeaders(), body: JSON.stringify(input || {}) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.request_id) {
+    const detail = Array.isArray(data.detail) ? data.detail.map(d => `${(d.loc || []).slice(1).join('.')}: ${d.msg}`).join('; ') : (data.detail || data.error || `HTTP ${r.status}`);
+    throw new Error(`fal.ai refused the job (${r.status}): ${detail}`);
+  }
+  return { request_id: data.request_id, status_url: data.status_url, response_url: data.response_url };
+}
+async function falResult({ status_url, response_url }) {
+  if (!process.env.FAL_KEY) throw new Error('FAL_KEY is not set on Vercel');
+  if (!falUrlOk(status_url) || !falUrlOk(response_url)) throw new Error('status_url and response_url must be fal queue URLs');
+  const t0 = Date.now(); let status = '';
+  while (Date.now() - t0 < 25000) {
+    const s = await fetch(status_url, { headers: falHeaders() });
+    const sd = await s.json().catch(() => ({}));
+    status = sd.status || '';
+    if (status === 'COMPLETED') break;
+    if (!s.ok && s.status !== 202) return { status: 'failed', http_status: s.status, error: sd.detail || `status check failed (${s.status})` };
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  if (status !== 'COMPLETED') return { status: 'pending', queue_status: status || 'IN_QUEUE' };
+  const r = await fetch(response_url, { headers: falHeaders() });
+  const result = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const detail = Array.isArray(result.detail) ? result.detail.map(d => d.msg).join('; ') : (result.detail || `HTTP ${r.status}`);
+    return { status: 'failed', http_status: r.status, error: String(detail) };
+  }
+  // hand any result images over as blocks too, so the page can show and inspect them without a second call
+  const urls = (result.images || []).map(i => i?.url).filter(Boolean).slice(0, 3);
+  let blocks = [];
+  try { blocks = await Promise.all(urls.map(imageBlock)); } catch (e) { blocks = []; }
+  return { status: 'completed', result, ...(blocks.length ? { __content: blocks } : {}) };
+}
+
 async function fetchImages({ urls }) {
   const list = (Array.isArray(urls) ? urls : []).filter(Boolean).slice(0, 4);
   if (!list.length) throw new Error('urls[] is required');
@@ -398,6 +450,7 @@ async function health() {
     if (error) throw new Error(error.message);
   } catch (e) { out.problems.push(`Storage is unreachable (${e.message}). The Supabase project is probably paused: restore it from the Supabase dashboard.`); }
   out.locked = !!process.env.MCP_SECRET;
+  out.fal = !!process.env.FAL_KEY;   // true = the backend can run fal models itself
   out.ok = out.problems.length === 0;
   return out;
 }
@@ -412,7 +465,7 @@ async function listLibrary({ limit = 40 } = {}) {
 // ── JSON-RPC ─────────────────────────────────────────────────────────────
 const rpc = (id, result) => ({ jsonrpc: '2.0', id, result });
 const rpcErr = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
-const HANDLERS = { fetch_images: fetchImages, render_frames: renderFrames, health, narrate_start: narrateStart, narrate_realign: narrateRealign, narrate_status: narrateStatus, render_video: renderVideo, poll_render: (a) => a?.frames ? renderFrames(a) : pollRender(a), list_library: (a) => Array.isArray(a?.images) ? fetchImages({ urls: a.images }) : listLibrary(a) };
+const HANDLERS = { fal_submit: falSubmit, fal_result: falResult, fetch_images: fetchImages, render_frames: renderFrames, health: (a) => (a?.op && a.op !== 'health' && HANDLERS[a.op]) ? HANDLERS[a.op](a.args || {}) : health(), narrate_start: narrateStart, narrate_realign: narrateRealign, narrate_status: narrateStatus, render_video: renderVideo, poll_render: (a) => a?.frames ? renderFrames(a) : pollRender(a), list_library: (a) => Array.isArray(a?.images) ? fetchImages({ urls: a.images }) : listLibrary(a) };
 
 export default async function handler(req, res) {
   const secret = process.env.MCP_SECRET;
